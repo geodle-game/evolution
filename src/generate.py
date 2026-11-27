@@ -18,6 +18,10 @@ BAR = TPB * 4
 
 BPM_DEFAULT = 148
 
+# Standard 88-key piano range (MIDI note numbers)
+LOWEST_NOTE = 21   # A0
+HIGHEST_NOTE = 108 # C8
+
 # D harmonic minor
 SCALE = [0, 2, 3, 5, 7, 8, 11]
 ROOT = 50
