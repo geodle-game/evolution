@@ -1,301 +1,561 @@
-"""
-EVOLUTION v2 — layered procedural piano MIDI generator.
-
-Engines:
-  1. Bass: anchors harmony and adds weight.
-  2. Arpeggio: fast repeating patterns.
-  3. Melody: develops a recurring motif.
-  4. Chords: rhythmic harmonic attacks.
-  5. Chaos: short high-register runs and bursts.
-
-Game of Life changes the activity map. Mandelbrot escape-time values influence
-motif mutation and pitch choices. A rule-based evaluator guides notes toward
-the current harmony and nearby melodic motion.
-
-This is algorithmic/rule-based composition, not a trained AI model.
-"""
-from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 from pathlib import Path
 
 import mido
-from mido import Message, MidiFile, MidiTrack, MetaMessage, bpm2tempo
 
-# D harmonic minor gives a stronger leading tone and a dramatic dominant.
+
+# ============================================================
+# EVOLUTION III
+# Algorithmic virtuoso piano composer
+# ============================================================
+
+TICKS_PER_BEAT = 480
+TICKS_PER_BAR = TICKS_PER_BEAT * 4
+
+# D harmonic minor: a dramatic, flexible piano palette.
 SCALE = [0, 2, 3, 5, 7, 8, 11]
-CHORDS = [
-    [2, 5, 9],    # B diminished colour
-    [0, 3, 7],    # D minor
-    [5, 9, 0],    # Bb
-    [7, 11, 2],   # A major
-    [3, 7, 10],   # F
-    [8, 0, 3],    # C augmented-ish colour
-    [7, 11, 2],   # A major dominant
-    [0, 3, 7],    # D minor resolution
-]
+ROOT = 50  # D3
 
-TPB = 480
-TICKS_PER_BAR = TPB * 4
+LOWEST_NOTE = 36
+HIGHEST_NOTE = 96
 
 
-def life_seed(w: int, h: int, rng: random.Random) -> list[list[int]]:
-    # A denser initial state, with a few deliberate clusters.
-    g = [[1 if rng.random() < 0.34 else 0 for _ in range(w)] for _ in range(h)]
-    for cy, cx in [(3, 3), (8, 11), (12, 5)]:
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                g[(cy + dy) % h][(cx + dx) % w] = 1
-    return g
+# ============================================================
+# GAME OF LIFE
+# Controls gesture activation and rhythmic activity.
+# ============================================================
+
+def make_grid(rng, size=16):
+    return [
+        [1 if rng.random() < 0.34 else 0 for _ in range(size)]
+        for _ in range(size)
+    ]
 
 
-def life_step(g: list[list[int]]) -> list[list[int]]:
-    h, w = len(g), len(g[0])
-    out = [[0] * w for _ in range(h)]
-    for y in range(h):
-        for x in range(w):
-            n = sum(g[(y+dy) % h][(x+dx) % w]
-                    for dy in (-1, 0, 1) for dx in (-1, 0, 1)
-                    if dx or dy)
-            out[y][x] = int(n == 3 or (g[y][x] and n == 2))
-    return out
+def life_step(grid):
+    size = len(grid)
+    result = [[0] * size for _ in range(size)]
 
+    for y in range(size):
+        for x in range(size):
+            neighbours = 0
 
-def mandelbrot(w: int, h: int, zoom: float, ox: float, oy: float) -> list[list[int]]:
-    result = []
-    for y in range(h):
-        row = []
-        cy = oy + (y / max(1, h-1) - 0.5) * (2.2 / zoom)
-        for x in range(w):
-            cx = ox + (x / max(1, w-1) - 0.5) * (3.2 / zoom)
-            zx = zy = 0.0
-            count = 0
-            while zx*zx + zy*zy <= 4 and count < 64:
-                zx, zy = zx*zx - zy*zy + cx, 2*zx*zy + cy
-                count += 1
-            row.append(count)
-        result.append(row)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+
+                    ny = (y + dy) % size
+                    nx = (x + dx) % size
+                    neighbours += grid[ny][nx]
+
+            if grid[y][x]:
+                result[y][x] = int(neighbours in (2, 3))
+            else:
+                result[y][x] = int(neighbours == 3)
+
     return result
 
 
-def scale_pitch(p: int) -> int:
-    octave, pc = divmod(p, 12)
-    nearest = min(SCALE, key=lambda s: min((s-pc) % 12, (pc-s) % 12))
-    return octave * 12 + nearest
+def activity_pattern(grid, bar, rng):
+    row = grid[bar % len(grid)]
+
+    # Convert living cells into rhythmic activation points.
+    active = [i for i, cell in enumerate(row) if cell]
+
+    # Prevent a quiet or dying grid from killing the music.
+    if len(active) < 4:
+        active.extend(rng.sample(range(16), 4))
+
+    return sorted(set(active))
 
 
-def chord_tones(chord: list[int], lo: int, hi: int) -> list[int]:
-    return [p for p in range(lo, hi+1) if p % 12 in chord]
+# ============================================================
+# MANDELBROT
+# Controls phrase transformation and musical complexity.
+# ============================================================
+
+def mandelbrot_value(x, y, max_iterations=48):
+    c = complex(x, y)
+    z = 0j
+
+    for i in range(max_iterations):
+        z = z * z + c
+
+        if abs(z) > 2:
+            return i / max_iterations
+
+    return 1.0
 
 
-def adapt_pitch(target: int, chord: list[int], prev: int | None,
-                lo: int, hi: int, tension: float = 0.25) -> int:
-    candidates = chord_tones(chord, lo, hi)
-    def score(p: int) -> float:
-        target_cost = abs(p-target) * (0.62 if tension < 0.6 else 0.42)
-        leap_cost = 0 if prev is None else abs(p-prev) * (0.32 if tension < 0.6 else 0.12)
-        register_cost = abs(p - (lo+hi)//2) * 0.025
-        # Under high tension, allow larger leaps and upper-register targets.
-        return target_cost + leap_cost + register_cost
-    return min(candidates, key=score)
+def fractal_parameters(bar, gesture, total_bars):
+    # Explore different regions of the Mandelbrot plane.
+    progress = bar / max(1, total_bars - 1)
+
+    x = -0.72 + progress * 0.42
+    y = -0.18 + math.sin(gesture * 1.73 + bar * 0.31) * 0.24
+
+    value = mandelbrot_value(x, y)
+
+    return value
 
 
-def add_note(events: list[tuple[int, int, int, int]], tick: int, pitch: int,
-             velocity: int, duration: int):
-    events.append((max(0, tick), pitch, max(1, min(127, velocity)), max(30, duration)))
+# ============================================================
+# MUSICAL HELPERS
+# ============================================================
+
+def scale_note(degree, octave=0):
+    index = degree % len(SCALE)
+    extra_octaves = degree // len(SCALE)
+
+    return ROOT + SCALE[index] + 12 * (octave + extra_octaves)
 
 
-def motif_from_reference(path: Path, seconds: float = 10.0, slots: int = 16) -> list[int] | None:
-    """Extract a rough upper-register contour from the first seconds of a reference MIDI.
-
-    The original V1 file has one track with overlapping notes, so this is not
-    true source separation. Sampling the highest note in each time window gives
-    us a useful contour seed while leaving the original MIDI untouched.
-    """
-    if not path.exists():
-        return None
-    try:
-        source = MidiFile(path)
-        tempo = 500000
-        events = []
-        for track in source.tracks:
-            tick = 0
-            for msg in track:
-                tick += msg.time
-                if msg.type == "set_tempo":
-                    tempo = msg.tempo
-                elif msg.type == "note_on" and msg.velocity > 0:
-                    sec = mido.tick2second(tick, source.ticks_per_beat, tempo)
-                    if sec < seconds:
-                        events.append((sec, msg.note))
-        if not events:
-            return None
-        motif = []
-        for i in range(slots):
-            start = seconds * i / slots
-            end = seconds * (i + 1) / slots
-            pitches = [pitch for sec, pitch in events if start <= sec < end]
-            motif.append(max(pitches) if pitches else (motif[-1] if motif else 74))
-        # Keep the contour, but transpose it into a playable middle/high register.
-        centre = sum(motif) / len(motif)
-        shift = round((78 - centre) / 12) * 12
-        return [scale_pitch(p + shift) for p in motif]
-    except (OSError, ValueError):
-        return None
+def clamp_pitch(pitch):
+    return max(LOWEST_NOTE, min(HIGHEST_NOTE, pitch))
 
 
-def generate(seed: int, bars: int, bpm: int, out: Path, density: float):
+def section_intensity(bar, total_bars):
+    p = bar / max(1, total_bars - 1)
+
+    # Gradual growth, instability, then a final peak.
+    if p < 0.20:
+        return 0.35 + p * 1.3
+    elif p < 0.55:
+        return 0.61 + (p - 0.20) * 0.65
+    elif p < 0.82:
+        return 0.84 + (p - 0.55) * 0.35
+    elif p < 0.96:
+        return 0.94 + (p - 0.82) * 0.42
+    else:
+        return 0.62
+
+
+# ============================================================
+# VIRTUOSO GESTURES
+# These are musical actions, not separate instruments.
+# ============================================================
+
+GESTURE_TYPES = [
+    "run",
+    "arpeggio",
+    "repeated",
+    "leaps",
+    "chords",
+    "chromatic",
+]
+
+
+def generate_gesture(kind, start, span, intensity, rng, fractal, motif):
+    notes = []
+
+    # More subdivisions as intensity increases.
+    subdivision = rng.choice([30, 40, 60, 80])
+    if intensity > 0.82:
+        subdivision = rng.choice([20, 24, 30, 40])
+
+    count = max(4, int(span / subdivision))
+    direction = rng.choice([-1, 1])
+
+    base_degree = rng.randrange(7)
+    octave = rng.choice([0, 1, 2])
+
+    # Fractal value controls transposition and contour.
+    shift = int(fractal * 9) - 4
+
+    for i in range(count):
+        tick = start + i * subdivision
+
+        if tick >= start + span:
+            break
+
+        degree = base_degree
+
+        if kind == "run":
+            degree += direction * i
+            pitch = scale_note(degree, octave) + shift
+
+        elif kind == "arpeggio":
+            pattern = [0, 2, 4, 6, 4, 2, 1, 4]
+            degree += pattern[i % len(pattern)]
+            pitch = scale_note(degree, octave) + shift
+
+        elif kind == "repeated":
+            degree += (i // 4) % 3
+            pitch = scale_note(degree, octave) + shift
+
+        elif kind == "leaps":
+            degree += direction * (i * 2 + (i % 3) * 2)
+            pitch = scale_note(degree, octave) + shift
+
+        elif kind == "chromatic":
+            degree += direction * i
+            pitch = scale_note(degree, octave) + rng.choice([-1, 0, 1])
+
+        elif kind == "chords":
+            degree += (i // 2) % 4
+            root = scale_note(degree, octave) + shift
+            chord = [
+                root,
+                root + 3,
+                root + 7,
+                root + 12,
+            ]
+
+            # Chords become larger and more frequent near the climax.
+            chord_size = 2 + int(intensity * 2)
+
+            for p in chord[:chord_size]:
+                notes.append((
+                    tick,
+                    clamp_pitch(p),
+                    subdivision * rng.uniform(1.0, 2.2),
+                    int(68 + intensity * 35),
+                ))
+
+            continue
+
+        else:
+            pitch = scale_note(degree, octave)
+
+        # Occasionally borrow a note from the earlier motif.
+        if motif and kind != "chords" and rng.random() < 0.16:
+            pitch = motif[i % len(motif)] + rng.choice([-12, 0, 12])
+
+        pitch = clamp_pitch(pitch)
+
+        duration = subdivision * rng.uniform(0.75, 1.8)
+        velocity = int(62 + intensity * 43 + rng.randint(-7, 7))
+        velocity = max(45, min(125, velocity))
+
+        notes.append((tick, pitch, duration, velocity))
+
+    return notes
+
+
+# ============================================================
+# EVOLUTIONARY PHRASE EVALUATION
+# Generate alternatives and select the most musically useful.
+# ============================================================
+
+def evaluate_phrase(notes, previous_pitch=None):
+    if not notes:
+        return -999
+
+    pitches = [n[1] for n in notes]
+    score = 0.0
+
+    # Reward notes that belong to the musical scale.
+    in_scale = sum(
+        1 for p in pitches
+        if (p - ROOT) % 12 in SCALE
+    )
+    score += (in_scale / len(pitches)) * 30
+
+    # Reward melodic movement without excessive random jumping.
+    intervals = [
+        abs(pitches[i] - pitches[i - 1])
+        for i in range(1, len(pitches))
+    ]
+
+    if intervals:
+        moderate = sum(1 for x in intervals if 1 <= x <= 12)
+        score += moderate / len(intervals) * 22
+
+        # Some large jumps are desirable in virtuoso music.
+        large = sum(1 for x in intervals if x >= 12)
+        score += min(large, 4) * 1.5
+
+        # Penalise excessive identical consecutive pitches.
+        repeats = sum(1 for x in intervals if x == 0)
+        score -= repeats * 1.8
+
+    # Reward useful register coverage.
+    score += min(18, (max(pitches) - min(pitches)) * 0.35)
+
+    # Encourage continuity between gestures.
+    if previous_pitch is not None:
+        score -= abs(pitches[0] - previous_pitch) * 0.12
+
+    # Reward some variety in the phrase.
+    score += len(set(pitches)) * 0.45
+
+    return score
+
+
+def evolve_gesture(kind, start, span, intensity, rng, fractal, motif,
+                   previous_pitch=None):
+    candidates = []
+
+    for _ in range(7):
+        candidate = generate_gesture(
+            kind, start, span, intensity, rng, fractal, motif
+        )
+
+        score = evaluate_phrase(candidate, previous_pitch)
+        candidates.append((score, candidate))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    # Occasionally select a less predictable candidate.
+    if len(candidates) > 1 and rng.random() < 0.18:
+        return rng.choice(candidates[:3])[1]
+
+    return candidates[0][1]
+
+
+# ============================================================
+# COMPOSITION ENGINE
+# ============================================================
+
+def compose(seed, bars, bpm):
     rng = random.Random(seed)
-    w = h = 24
-    life = life_seed(w, h, rng)
-    fractal = mandelbrot(w, h, zoom=1.15, ox=-0.55, oy=0.0)
+    grid = make_grid(rng)
 
-    # Each engine owns a distinct MIDI track. All use piano-family instruments.
-    tracks_data: dict[str, list[tuple[int, int, int, int]]] = {
-        "Bass": [], "Arpeggio": [], "Melody": [], "Chords": [], "Chaos": []
-    }
-    previous_melody = None
-    motif = [74, 77, 81, 79, 77, 72, 74, 69]
-    reference_path = Path("reference/evolution.mid")
-    reference_motif = motif_from_reference(reference_path)
-    if reference_motif:
-        motif = reference_motif
-    section_activity = []
+    all_notes = []
+    motif = []
+    previous_pitch = None
+    section_data = []
 
     for bar in range(bars):
-        section = min(3, int(4 * bar / max(1, bars)))
-        # 4-stage arc: emergence, growth, instability, climax/resolution.
-        intensity = [0.42, 0.68, 0.86, 1.0][section]
-        if section == 3 and bar >= int(bars * 0.94):
-            intensity = 0.58  # leave space for a final statement
-        chord = CHORDS[bar % len(CHORDS)]
-        pop = sum(map(sum, life))
-        section_activity.append({"bar": bar + 1, "live_cells": pop,
-                                 "section": ["emergence", "growth", "instability", "climax"][section],
-                                 "intensity": round(intensity, 2)})
+        intensity = section_intensity(bar, bars)
 
-        # Four beats; 16 sixteenth-note slots.
-        for step in range(16):
-            tick = bar * TICKS_PER_BAR + step * 120
-            col = (step * 2 + bar * 3) % w
-            row = (bar + step * 3) % h
-            life_value = life[row][col]
-            neighbours = sum(life[(row+dy) % h][(col+dx) % w]
-                             for dy in (-1, 0, 1) for dx in (-1, 0, 1)
-                             if dx or dy)
-            fractal_value = fractal[(bar * 3 + step) % h][(step + bar) % w]
-            pulse = step % 4 == 0
+        # Evolve the cellular automaton.
+        if bar > 0:
+            grid = life_step(grid)
 
-            # BASS: strong beat anchors, occasional octave reinforcement.
-            if pulse and (step in (0, 8) or rng.random() < 0.35):
-                root_pc = chord[0]
-                bass_pitch = min(range(34, 54), key=lambda p: abs(p % 12 - root_pc))
-                add_note(tracks_data["Bass"], tick, bass_pitch, int(82 + 25*intensity), 390)
-                if intensity > 0.7 and step == 0:
-                    add_note(tracks_data["Bass"], tick, bass_pitch + 12, 66, 300)
+        active = activity_pattern(grid, bar, rng)
 
-            # ARPEGGIO: 16ths, with selected 32nd-note flourishes.
-            arp_probability = density * (0.35 + intensity * 0.62)
-            if rng.random() < arp_probability or (step % 2 == 0 and intensity > 0.65):
-                tones = chord_tones(chord, 57, 88)
-                index = (step + bar + fractal_value) % len(tones)
-                arp_pitch = tones[index]
-                add_note(tracks_data["Arpeggio"], tick, arp_pitch,
-                         int(56 + 25*intensity), 88)
-                if intensity > 0.82 and step in (6, 7, 14, 15):
-                    upper = min(96, arp_pitch + 12)
-                    add_note(tracks_data["Arpeggio"], tick + 60, upper, 53, 48)
+        # The number of gestures rises throughout the piece.
+        gesture_count = int(3 + intensity * 5)
 
-            # MELODY: recurring motif, gently transformed by Life + fractal.
-            if step in (0, 2, 4, 6, 8, 10, 12, 14):
-                motif_index = (step // 2 + bar) % len(motif)
-                mutation = ((fractal_value % 5) - 2) + (neighbours - 3)
-                if life_value and rng.random() < 0.65:
-                    mutation += rng.choice([-5, -2, 0, 2, 5, 7])
-                target = scale_pitch(motif[motif_index] + mutation)
-                melody_pitch = adapt_pitch(target, chord, previous_melody, 65, 91,
-                                           tension=0.25 + 0.7*intensity)
-                vel = int(70 + 28*intensity + (8 if life_value else 0))
-                add_note(tracks_data["Melody"], tick, melody_pitch, vel,
-                         150 if step % 4 else 220)
-                previous_melody = melody_pitch
+        if bar == bars - 1:
+            gesture_count += 2
 
-            # CHORDS: punctuate the bar, with denser inversions as intensity rises.
-            if step in (0, 4, 8, 12):
-                voicing = chord_tones(chord, 48, 76)
-                voicing = sorted(voicing, key=lambda p: abs(p-62))[:3]
-                if intensity > 0.65:
-                    voicing += [p+12 for p in voicing if p+12 <= 84]
-                for p in voicing:
-                    add_note(tracks_data["Chords"], tick, p,
-                             int(48 + 26*intensity), 210)
+        bar_notes = []
 
-            # CHAOS: concentrated bursts, not constant clutter.
-            burst_slots = (5, 6, 7, 13, 14, 15)
-            burst_probability = (0.12 + 0.68*intensity) * (0.35 + neighbours/12)
-            if step in burst_slots and rng.random() < burst_probability:
-                run_length = 2 if intensity < 0.7 else rng.choice([3, 4, 5])
-                start = rng.choice(chord_tones(chord, 76, 91))
-                for j in range(run_length):
-                    p = scale_pitch(start + (j * rng.choice([1, 2, 3])))
-                    p = max(72, min(100, p))
-                    add_note(tracks_data["Chaos"], tick + j*40, p,
-                             int(48 + 35*intensity), 34)
+        for g in range(gesture_count):
+            fractal = fractal_parameters(bar, g, bars)
 
-        life = life_step(life)
-        # If the Life grid becomes too sparse, inject a small new seed cluster.
-        if sum(map(sum, life)) < 24:
-            cy, cx = rng.randrange(h), rng.randrange(w)
-            for dy in range(-1, 2):
-                for dx in range(-1, 2):
-                    life[(cy+dy) % h][(cx+dx) % w] = 1
+            # Cell activity influences gesture timing.
+            cell = active[g % len(active)]
+            start = bar * TICKS_PER_BAR + cell * 120
 
-    mid = MidiFile(ticks_per_beat=TPB)
-    for channel, (name, notes) in enumerate(tracks_data.items()):
-        track = MidiTrack()
-        mid.tracks.append(track)
-        track.append(MetaMessage("track_name", name=name, time=0))
-        track.append(MetaMessage("set_tempo", tempo=bpm2tempo(bpm), time=0))
-        track.append(Message("program_change", channel=channel, program=0, time=0))
-        events = []
-        for tick, pitch, velocity, duration in notes:
-            events.append((tick, 1, pitch, velocity))
-            events.append((tick+duration, 0, pitch, 0))
-        events.sort(key=lambda e: (e[0], e[1]))
-        last = 0
-        for tick, on, pitch, vel in events:
-            track.append(Message("note_on" if on else "note_off",
-                                 channel=channel, note=pitch, velocity=vel,
-                                 time=max(0, tick-last)))
-            last = tick
-        track.append(MetaMessage("end_of_track", time=0))
+            # Some gestures overlap deliberately.
+            if g > 0 and rng.random() < intensity * 0.55:
+                start -= rng.choice([30, 60, 90])
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    mid.save(out)
-    total = sum(len(v) for v in tracks_data.values())
-    report = {
-        "title": "EVOLUTION II",
-        "reference_motif_used": bool(reference_motif),
-        "seed": seed, "bars": bars, "tempo_bpm": bpm,
-        "note_events": total,
-        "tracks": {k: len(v) for k, v in tracks_data.items()},
-        "method": "Game of Life + Mandelbrot + five piano engines + rule-based adaptation",
-        "sections": section_activity,
-        "note": "High event density is intentional; reduce --density if playback becomes muddy."
-    }
-    out.with_suffix(".json").write_text(json.dumps(report, indent=2))
-    print(f"Created {out}: {total} note events across {len(tracks_data)} tracks")
+            start = max(bar * TICKS_PER_BAR, start)
+
+            span = rng.choice([240, 360, 480, 600])
+
+            # Select gesture type using both systems.
+            kind_index = int(
+                (fractal * 5 + cell / 16 * 2 + rng.random()) * 2
+            ) % len(GESTURE_TYPES)
+
+            kind = GESTURE_TYPES[kind_index]
+
+            # Runs and note storms become more common later.
+            if intensity > 0.75 and rng.random() < 0.45:
+                kind = rng.choice(["run", "repeated", "leaps"])
+
+            if intensity > 0.9 and rng.random() < 0.30:
+                kind = "chords"
+
+            gesture = evolve_gesture(
+                kind,
+                start,
+                span,
+                intensity,
+                rng,
+                fractal,
+                motif,
+                previous_pitch,
+            )
+
+            bar_notes.extend(gesture)
+
+            if gesture:
+                previous_pitch = gesture[-1][1]
+
+        # Keep an opening motif for later transformation.
+        if bar < min(4, bars):
+            motif.extend(n[1] for n in bar_notes[:8])
+
+        # Bring back transformed material throughout the piece.
+        if motif and bar > 5 and rng.random() < 0.65:
+            for i, pitch in enumerate(motif[:12]):
+                if rng.random() < intensity:
+                    transformed = pitch + rng.choice([-24, -12, 0, 12, 24])
+                    bar_notes.append((
+                        bar * TICKS_PER_BAR + i * 30,
+                        clamp_pitch(transformed),
+                        45,
+                        int(65 + intensity * 45),
+                    ))
+
+        all_notes.extend(bar_notes)
+
+        section_data.append({
+            "bar": bar + 1,
+            "live_cells": sum(sum(row) for row in grid),
+            "intensity": round(intensity, 3),
+            "gestures": gesture_count,
+            "note_events": len(bar_notes),
+        })
+
+    # Final dramatic chord.
+    final_tick = bars * TICKS_PER_BAR
+    final_chord = [ROOT - 2, ROOT + 3, ROOT + 7, ROOT + 12, ROOT + 19]
+
+    for pitch in final_chord:
+        all_notes.append((
+            final_tick,
+            clamp_pitch(pitch),
+            TICKS_PER_BEAT * 4,
+            120,
+        ))
+
+    return all_notes, section_data
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+# ============================================================
+# MIDI EXPORT
+# One piano track, one piano channel.
+# ============================================================
+
+def export_midi(notes, output, bpm):
+    midi = mido.MidiFile(ticks_per_beat=TICKS_PER_BEAT)
+    track = mido.MidiTrack()
+    midi.tracks.append(track)
+
+    track.append(mido.MetaMessage(
+        "set_tempo",
+        tempo=mido.bpm2tempo(bpm),
+        time=0,
+    ))
+
+    track.append(mido.Message(
+        "program_change",
+        channel=0,
+        program=0,
+        time=0,
+    ))
+
+    events = []
+
+    for start, pitch, duration, velocity in notes:
+        end = start + max(30, int(duration))
+
+        events.append((
+            int(start),
+            1,
+            pitch,
+            velocity,
+        ))
+        events.append((
+            int(end),
+            0,
+            pitch,
+            0,
+        ))
+
+    # Note-offs before note-ons at the same tick.
+    events.sort(key=lambda e: (e[0], e[1]))
+
+    previous_tick = 0
+
+    for tick, is_on, pitch, velocity in events:
+        delta = max(0, tick - previous_tick)
+
+        if is_on:
+            message = mido.Message(
+                "note_on",
+                channel=0,
+                note=pitch,
+                velocity=velocity,
+                time=delta,
+            )
+        else:
+            message = mido.Message(
+                "note_off",
+                channel=0,
+                note=pitch,
+                velocity=0,
+                time=delta,
+            )
+
+        track.append(message)
+        previous_tick = tick
+
+    track.append(mido.MetaMessage("end_of_track", time=0))
+
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    midi.save(str(output))
+
+    return output
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="EVOLUTION III - Algorithmic Virtuoso Piano"
+    )
+
     parser.add_argument("--seed", type=int, default=23)
     parser.add_argument("--bars", type=int, default=32)
     parser.add_argument("--bpm", type=int, default=148)
-    parser.add_argument("--density", type=float, default=0.82,
-                        help="Arpeggio activity multiplier, usually 0.4–1.0")
-    parser.add_argument("--output", type=Path, default=Path("output/evolution_v2.mid"))
+    parser.add_argument("--output", default="output/evolution.mid")
+
     args = parser.parse_args()
-    generate(args.seed, args.bars, args.bpm, args.output, args.density)
+
+    notes, sections = compose(
+        args.seed,
+        args.bars,
+        args.bpm,
+    )
+
+    output = export_midi(
+        notes,
+        args.output,
+        args.bpm,
+    )
+
+    report = {
+        "title": "EVOLUTION III - Virtuoso Engine",
+        "seed": args.seed,
+        "bars": args.bars,
+        "tempo_bpm": args.bpm,
+        "note_events": len(notes),
+        "tracks": 1,
+        "algorithm": [
+            "Conway Game of Life",
+            "Mandelbrot escape-time exploration",
+            "Evolutionary phrase selection",
+            "Virtuoso gesture generation",
+        ],
+        "sections": sections,
+    }
+
+    report_path = output.with_suffix(".json")
+    report_path.write_text(
+        json.dumps(report, indent=2),
+        encoding="utf-8",
+    )
+
+    print(f"Generated: {output}")
+    print(f"Note events: {len(notes)}")
+    print(f"Report: {report_path}")
+
+
+if __name__ == "__main__":
+    main()
