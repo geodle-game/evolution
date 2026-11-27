@@ -1,0 +1,58 @@
+name: Generate EVOLUTION MIDI
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Starting pattern seed"
+        required: true
+        default: "23"
+      bars:
+        description: "Number of bars"
+        required: true
+        default: "32"
+      bpm:
+        description: "Tempo"
+        required: true
+        default: "148"
+
+  push:
+    paths:
+      - "src/**"
+      - "requirements.txt"
+      - ".github/workflows/generate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate MIDI
+        run: |
+          python src/generate.py \
+            --seed "${{ inputs.seed || '23' }}" \
+            --bars "${{ inputs.bars || '32' }}" \
+            --bpm "${{ inputs.bpm || '148' }}" \
+            --output output/evolution.mid
+
+      - name: Upload MIDI and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: evolution-midi
+          path: |
+            output/evolution.mid
+            output/evolution.json
